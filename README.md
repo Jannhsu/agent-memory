@@ -14,6 +14,39 @@ This project uses that mechanism for memory. Nothing more.
 
 Memory is stored as skill files — plain markdown. The agent's own intelligence handles retrieval: it reads skill descriptions (always visible) and decides which to load. No embedding similarity search. No re-ranking. The agent *is* the retrieval engine.
 
+### Architecture
+
+Two paths, by design. The 80/20 rule: a small amount of curated memory serves most retrieval needs. Everything else is recorded cheaply and retrieved rarely.
+
+```mermaid
+flowchart LR
+    Conv(Conversation)
+
+    subgraph Curated ["Curated Path"]
+        direction TB
+        Detect("Agent detects<br/>valuable info") --> Mgr("memory-manager")
+        Mgr --> P("memory-profile")
+        Mgr --> Pr("memory-procedures")
+        Mgr --> D("memory-directives")
+    end
+
+    subgraph Episodic ["Episodic Path"]
+        direction TB
+        Hook("Plugin hook /<br/>SessionEnd") --> Skill("SKILL.md<br/>summaries + keywords")
+        Hook --> Ref("reference/*.md<br/>daily logs")
+    end
+
+    Conv -->|"high value<br/>high frequency"| Detect
+    Conv -->|"all conversations<br/>low frequency"| Hook
+
+    style Curated fill:#e8f5e9,stroke:#43a047
+    style Episodic fill:#e3f2fd,stroke:#1e88e5
+```
+
+**Curated path** (left): The agent, guided by `memory-manager`, classifies and stores high-value information into dedicated skill files — one per category. Few entries, frequently retrieved. Each skill's frontmatter description acts as an always-visible index, making retrieval fast and precise.
+
+**Episodic path** (right): Every conversation is recorded automatically. Summaries go into a single `SKILL.md`; raw logs go into `reference/`. Many entries, rarely retrieved — only when the user asks "what did we do last time?" Tiered storage keeps cost low.
+
 ```
 skills/
   memory-profile/SKILL.md       # Who the user is, what the context is

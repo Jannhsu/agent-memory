@@ -1,0 +1,1 @@
+Memory files are automatically extracted, classified, and written by the plugin at session boundaries. Direct writes by the agent will cause duplicate content, format corruption, and classification conflicts. The agent should simply converse as normal — the plugin handles all memory extraction and storage automatically.

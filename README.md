@@ -1,86 +1,98 @@
 # agent-memory
 
-Long-term memory for AI agents. No database. No embeddings. Just markdown files that agents already know how to read and write.
+Agent reads, plugin writes. Fully automatic long-term memory for AI agents. No database. No embeddings. No agent participation required. A plugin extracts, classifies, and stores memories from conversations — the agent just talks.
 
 ## The Problem
 
-Most agent memory systems introduce a stack of their own: vector databases, embedding pipelines, retrieval APIs, custom query languages. They work in demos but create friction in practice — another service to run, another API to integrate, another thing that breaks at 2 AM.
+Most agent memory systems require the agent to *decide* what to remember. That's unreliable — agents forget to write, write to the wrong place, break formats, or introduce duplicates. The agent is busy solving the user's problem; memory management is a distraction.
 
-Meanwhile, agents like [OpenCode](https://github.com/nicepkg/opencode) and Claude Code already have a built-in **skill system**: markdown files with YAML frontmatter that agents load on demand based on relevance. The agent reads the description, decides if it needs the content, and loads it. That's a retrieval mechanism. It's just not called one.
+Meanwhile, agents like [OpenCode](https://github.com/nicepkg/opencode) and Claude Code already have a built-in **skill system**: markdown files with YAML frontmatter that agents load on demand based on relevance. That's a retrieval mechanism — it just isn't called one.
 
-This project uses that mechanism for memory. Nothing more.
+This project uses that mechanism for retrieval, and moves all write operations to a background plugin. The agent becomes a pure consumer of memory: it reads skill files when relevant, but never writes them.
 
 ## How It Works
 
-Memory is stored as skill files — plain markdown. The agent's own intelligence handles retrieval: it reads skill descriptions (always visible) and decides which to load. No embedding similarity search. No re-ranking. The agent *is* the retrieval engine.
+A plugin hook fires on every conversation turn. It calls a lightweight LLM (Gemini Flash) to extract facts from the exchange, stages them, and — at session boundaries — classifies and merges them into four category-specific skill files. The agent loads these skills on demand via frontmatter descriptions. No embedding search. No re-ranking. The agent *is* the retrieval engine.
 
 ### Architecture
 
-Two paths, by design. The 80/20 rule: a small amount of curated memory serves most retrieval needs. Everything else is recorded cheaply and retrieved rarely.
+Two layers, one pipeline. Every turn is recorded; session boundaries trigger classification and distribution.
 
 ```mermaid
-flowchart LR
-    Conv(Conversation)
-
-    subgraph Curated ["Curated Path"]
-        direction TB
-        Detect("Agent detects<br/>valuable info") --> Mgr("memory-manager")
-        Mgr --> P("memory-profile")
-        Mgr --> Pr("memory-procedures")
-        Mgr --> D("memory-directives")
+flowchart TB
+    subgraph L1 ["Layer 1 — Per Turn"]
+        direction LR
+        Turn("User/Assistant exchange")
+        Turn --> Log("reference/*.md<br/>raw daily log")
+        Turn --> Extract("Gemini Flash<br/>fact extraction")
+        Extract --> Stage("staging.md<br/>turn summaries")
     end
 
-    subgraph Episodic ["Episodic Path"]
-        direction TB
-        Hook("Plugin hook /<br/>SessionEnd") --> Skill("SKILL.md<br/>summaries + keywords")
-        Hook --> Ref("reference/*.md<br/>daily logs")
+    subgraph L2 ["Layer 2 — Session Boundary"]
+        direction LR
+        Swap("Session change<br/>detected") --> Read("Read & clear<br/>staging.md")
+        Read --> Classify("Gemini Flash<br/>classify facts")
+        Classify --> I("memory-identity")
+        Classify --> K("memory-knowledge")
+        Classify --> P("memory-preferences")
+        Classify --> Le("memory-lessons")
+        Read --> Recent("memory-recent<br/>overwrite with summary")
     end
 
-    Conv -->|"high value<br/>high frequency"| Detect
-    Conv -->|"all conversations<br/>low frequency"| Hook
+    Stage -.->|"next session starts"| Swap
 
-    style Curated fill:#e8f5e9,stroke:#43a047
-    style Episodic fill:#e3f2fd,stroke:#1e88e5
+    style L1 fill:#e3f2fd,stroke:#1e88e5
+    style L2 fill:#e8f5e9,stroke:#43a047
 ```
 
-**Curated path** (left): The agent, guided by `memory-manager`, classifies and stores high-value information into dedicated skill files — one per category. Few entries, frequently retrieved. Each skill's frontmatter description acts as an always-visible index, making retrieval fast and precise.
+**Layer 1 (every turn):** The plugin appends the raw exchange to a date-partitioned log (`reference/YYYY-MM-DD.md`) and calls Gemini Flash to extract facts into `staging.md`.
 
-**Episodic path** (right): Every conversation is recorded automatically. Summaries go into a single `SKILL.md`; raw logs go into `reference/`. Many entries, rarely retrieved — only when the user asks "what did we do last time?" Tiered storage keeps cost low.
+**Layer 2 (session boundary):** When a new session starts, the plugin reads and immediately clears `staging.md` (preventing race conditions), then fires classification in the background. Gemini Flash routes each fact to the appropriate category skill. A second LLM call per category merges new facts with existing ones — deduplicating, resolving contradictions, and updating the frontmatter description.
 
 ```
 skills/
-  memory-profile/SKILL.md       # Who the user is, what the context is
-  memory-procedures/SKILL.md    # How to do things
-  memory-directives/SKILL.md    # What should or shouldn't be done
-  memory-episodes/SKILL.md      # What happened (auto-managed)
-  memory-manager/SKILL.md       # Classification guide for the agent
+  memory-identity/SKILL.md       # Who the user is
+  memory-knowledge/SKILL.md      # What the user's domain looks like
+  memory-preferences/SKILL.md    # How the agent should behave
+  memory-lessons/SKILL.md        # What went wrong and why
+  memory-recent/
+    SKILL.md                     # Last session summary (sliding window)
+    staging.md                   # Turn buffer (cleared on swap)
+    reference/*.md               # Raw daily conversation logs
 
 plugins/
-  memory-episodes.js            # Hook that records conversations automatically
+  memory.js                      # Plugin that drives everything above
+  memory-state.json              # Session tracking state
 ```
 
-### Four Orthogonal Categories
+### Four Categories
 
-| Category | Question it answers | Examples |
-|----------|-------------------|----------|
-| **Profile** | What is true? | "Backend is Python + FastAPI", "User's timezone is UTC+8" |
-| **Procedures** | How to do X? | "Deploy: run CI, then code review, then push to prod" |
-| **Directives** | Should I do X? | "Always confirm before deleting files", "Don't use ORM for bulk inserts — too slow" |
-| **Episodes** | What happened? | "Mar 10: migrated auth to JWT, resolved token refresh bug" |
+| Category | What it stores | Examples |
+|----------|---------------|----------|
+| **Identity** | Objective facts about the user | "Operations manager at Acme Corp", "Team of 5 in Guangzhou" |
+| **Knowledge** | Business domain knowledge | "Pricing formula: cost * 2.5 + shipping + 15% platform fee" |
+| **Preferences** | Instructions to the agent | "Show data in tables", "Use USD for all amounts" |
+| **Lessons** | Failures and insights | "Always test samples before bulk orders — got burned by defective batch" |
 
-The first three are managed by the agent through the **memory-manager** skill. The fourth is managed automatically by a plugin hook that records every conversation.
+Plus **Recent** — a sliding-window summary of the last session, overwritten on each session boundary. For historical detail, grep `reference/`.
 
-### Tiered Storage
+### Agent Reads, Plugin Writes
 
-Each skill file has a three-tier structure:
+The agent is explicitly forbidden from writing to memory files:
 
+```markdown
+<!-- Do NOT edit this file directly! Memory is maintained automatically
+by a dedicated plugin. Direct edits will cause duplicates and conflicts. -->
 ```
-frontmatter description    ≤1000 tokens    Always visible (agent decides relevance)
-body                       ≤10k tokens     Loaded on demand
-reference/*.md             Unlimited        Read when detail is needed
-```
 
-When the body grows large, the agent (guided by memory-manager) moves details to `reference/` and keeps only an index in the body. This is described in the management guide — the agent handles it.
+This is the core design choice. The plugin owns all writes: extraction, classification, deduplication, contradiction resolution, and frontmatter updates. The agent owns all reads: deciding which skills to load based on their descriptions.
+
+### Concurrency Safety
+
+- `swapInProgress` flag in `memory-state.json` prevents concurrent swaps
+- Stale lock detection (5 min timeout) recovers from crashes
+- Staging is cleared immediately after reading, before async classification begins
+- Classification and distribution run as fire-and-forget background tasks
 
 ## Installation
 
@@ -91,106 +103,45 @@ Copy `skills/` and `plugins/` to your agent's config directory:
 cp -r skills/* .opencode/skill/
 cp -r plugins/* .opencode/plugin/
 
-# Claude Code
+# Claude Code (skills only — see note below)
 cp -r skills/* .claude/skills/
 ```
 
-### Episodic Memory on Claude Code
+Set `GEMINI_API_KEY` in your environment. Without it, raw conversation logs are still written — only fact extraction and classification are skipped.
 
-Claude Code doesn't support JS plugin hooks, but it has `SessionEnd` hooks — shell commands that run when a conversation ends, with access to the full transcript.
+> **Important:** Add the following to your agent's instructions (e.g. `CLAUDE.md`, system prompt, or equivalent):
+>
+> *Memory files are automatically extracted, classified, and written by the plugin at session boundaries. Direct writes by the agent will cause duplicate content, format corruption, and classification conflicts. The agent should simply converse as normal — the plugin handles all memory extraction and storage automatically.*
 
-**1. Add the hook** to `.claude/settings.json`:
+### Claude Code Adaptation
 
-```json
-{
-  "hooks": {
-    "SessionEnd": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash .claude/hooks/capture-episode.sh"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
+Claude Code doesn't support JS plugin hooks natively. To use this system with Claude Code, adapt `memory.js` into a `SessionEnd` hook script that:
 
-**2. Create the capture script** at `.claude/hooks/capture-episode.sh`:
-
-```bash
-#!/bin/bash
-# Read hook input (JSON with session_id, transcript_path, etc.)
-INPUT=$(cat)
-TRANSCRIPT=$(echo "$INPUT" | jq -r '.transcript_path')
-
-[ ! -f "$TRANSCRIPT" ] && exit 0
-
-# Extract user/assistant turns from JSONL transcript
-USER=$(jq -rs '[.[] | select(.role=="user")] | last | .content[:500]' "$TRANSCRIPT")
-ASSISTANT=$(jq -rs '[.[] | select(.role=="assistant")] | last | .content[:1000]' "$TRANSCRIPT")
-
-DATE=$(date +%Y-%m-%d)
-TIME=$(date +%H:%M)
-DIR=".claude/skills/memory-episodes/reference"
-mkdir -p "$DIR"
-
-# Append raw log
-cat >> "$DIR/$DATE.md" <<EOF
-## [$TIME]
-
-> **User**
-> $USER
-
-**Assistant**
-$ASSISTANT
-
----
-
-EOF
-
-# Optional: call Gemini Flash to generate a summary for SKILL.md
-# Requires GEMINI_API_KEY in environment
-if [ -n "$GEMINI_API_KEY" ]; then
-  PROMPT="Summarize this conversation as one episode entry.\nUser: $USER\nAssistant: $ASSISTANT\nFormat:\n### $TIME — [title]\n**Keywords**: [3-5 keywords]\n[2-3 line summary]"
-  SUMMARY=$(curl -s "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$GEMINI_API_KEY" \
-    -H "Content-Type: application/json" \
-    -d "{\"contents\":[{\"parts\":[{\"text\":\"$PROMPT\"}]}],\"generationConfig\":{\"maxOutputTokens\":300}}" \
-    | jq -r '.candidates[0].content.parts[0].text // empty')
-
-  if [ -n "$SUMMARY" ]; then
-    SKILL=".claude/skills/memory-episodes/SKILL.md"
-    # Append summary under today's date header (simple append)
-    echo -e "\n## $DATE\n\n$SUMMARY\n" >> "$SKILL"
-  fi
-fi
-```
-
-```bash
-chmod +x .claude/hooks/capture-episode.sh
-```
-
-This gives Claude Code users the same episodic memory capability — raw logs always written, LLM summaries when `GEMINI_API_KEY` is set.
-
-The episodic memory plugin needs an LLM for summarisation. Set `GEMINI_API_KEY` in your environment. Without it, raw conversation logs are still written — only the summaries are skipped.
+1. Reads the session transcript
+2. Calls Gemini Flash for fact extraction
+3. Writes to `staging.md` and `reference/`
+4. Runs classification against the four category skills
 
 ## Design Decisions
 
 **Why not a vector database?**
-Adding a retrieval service means adding a dependency. Skill descriptions serve as a lightweight index. For the volume of personal memory (hundreds of entries, not millions), keyword matching in descriptions is sufficient. If the agent can read, it can retrieve.
+Skill descriptions serve as a lightweight index. For personal memory (hundreds of entries, not millions), the agent's own comprehension of frontmatter descriptions is sufficient retrieval. No embedding pipeline needed.
 
-**Why only 3+1 categories?**
-We started with more. Fewer categories mean less ambiguity when classifying. Three manually-managed categories (profile, procedures, directives) plus one auto-managed (episodes) cover the space without overlap. The memory-manager skill can create new categories if needed — but in practice, three is enough.
+**Why does the plugin write instead of the agent?**
+Agents are unreliable writers. They forget, they misclassify, they break formats, they duplicate. Moving all writes to a deterministic plugin eliminates an entire class of failure modes. The agent's job is to think, not to maintain a filing system.
 
-**Why is memory-manager a skill, not code?**
-Because the classification logic should be legible and editable. A markdown file that says "preferences and lessons both go to directives" is easier to adjust than a config object or a prompt buried in source code.
+**Why Gemini Flash?**
+Fact extraction and classification are high-volume, low-stakes tasks — perfect for a fast, cheap model. The primary agent (which may be expensive) is never burdened with memory management overhead.
+
+**Why four categories instead of three?**
+The previous design merged preferences and lessons into a single "directives" category. In practice, "reply in Chinese" (a preference) and "don't skip backup before migration" (a lesson) have different retrieval patterns and lifetimes. Splitting them improves precision.
+
+**Why a sliding window for recent memory?**
+Accumulating session summaries indefinitely creates an ever-growing file that degrades retrieval quality. Overwriting with only the last session keeps `memory-recent` small and highly relevant. Historical context lives in `reference/` logs, accessible on demand.
 
 ## Compatibility
 
-Skills work with any agent that supports markdown files with YAML frontmatter — including [OpenCode](https://github.com/nicepkg/opencode), Claude Code, and their forks. The episodic memory plugin uses OpenCode's `chat.message`, `experimental.text.complete`, and `event` hooks.
+The skill files work with any agent that supports markdown with YAML frontmatter — including [OpenCode](https://github.com/nicepkg/opencode), Claude Code, and their forks. The plugin uses OpenCode's `chat.message`, `experimental.text.complete`, and `event` hooks.
 
 ## License
 
